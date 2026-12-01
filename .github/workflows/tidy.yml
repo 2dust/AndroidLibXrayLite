@@ -1,98 +1,79 @@
-name: Check and Update xray-core
+name: Update Xray-core
 
 on:
   schedule:
     - cron: '0 0 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+  actions: write
+
+concurrency: update-xray-core
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   update:
+    name: Update Go dependencies
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout our repository
-        uses: actions/checkout@v5
+      - name: Check out source
+        uses: actions/checkout@v7
         with:
-          fetch-depth: '0'
+          fetch-depth: 0
 
-      - name: Fetch latest release tag from external repository
-        id: fetch-release
+      - name: Resolve latest Xray-core tag
         run: |
-          EXTERNAL_REPO="XTLS/Xray-core"
-          LATEST_TAG=$(curl -s https://api.github.com/repos/$EXTERNAL_REPO/tags | jq -r '.[0]')
-          LATEST_TAG_NAME=$(echo $LATEST_TAG | jq -r .name)
-          LATEST_TAG_SHA=$(echo $LATEST_TAG | jq -r .commit.sha)
-          echo "Latest tag from external repo: $LATEST_TAG_NAME"
-          echo "LATEST_TAG_NAME=$LATEST_TAG_NAME" >> $GITHUB_ENV
-          echo "LATEST_TAG_SHA=$LATEST_TAG_SHA" >> $GITHUB_ENV
+          refs=$(git ls-remote --tags --sort=-version:refname https://github.com/XTLS/Xray-core.git 'refs/tags/v*')
+          tag=$(awk '$2 ~ /^refs\/tags\/v[0-9]+\.[0-9]+\.[0-9]+$/ && !tag { tag = $2 } END { print tag }' <<< "$refs")
+          [[ -n "$tag" ]]
+          sha=$(awk -v tag="$tag" '$2 == tag { sha = $1 } $2 == tag "^{}" { peeled = $1 } END { print peeled ? peeled : sha }' <<< "$refs")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          {
+            echo "LATEST_TAG_NAME=${tag#refs/tags/}"
+            echo "LATEST_TAG_SHA=$sha"
+          } >> "$GITHUB_ENV"
 
-      - name: Fetch current repository release tag
-        id: fetch-current-tag
+      - name: Compare Xray-core tags
         run: |
-          CURRENT_TAG_NAME=$(git describe --tags --abbrev=0)
-          echo "Current tag in this repo: $CURRENT_TAG_NAME"
-          echo "CURRENT_TAG_NAME=$CURRENT_TAG_NAME" >> $GITHUB_ENV
-
-      - name: Compare tags
-        id: compare-tags
-        run: |
-          if [ "$LATEST_TAG_NAME" != "$CURRENT_TAG_NAME" ]; then
-              if [ "$(printf '%s\n' "$LATEST_TAG_NAME" "$CURRENT_TAG_NAME" | sort -V | tail -n1)" == "$CURRENT_TAG_NAME" ]; then 
-                echo "Upstream LATEST_TAG_NAME less than the CURRENT_TAG_NAME, no update needed."
-              else
-                echo "Tags are different. Updating..."
-                echo "needs_update=true" >> $GITHUB_ENV
-              fi
-          else
-            echo "Tags are the same. No update needed."
-            echo "needs_update=false" >> $GITHUB_ENV
+          tags=$(git tag --merged HEAD --sort=-version:refname)
+          current_tag=$(awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !tag { tag = $0 } END { print tag }' <<< "$tags")
+          newest_tag=$(printf '%s\n' "$current_tag" "$LATEST_TAG_NAME" | sort -V | tail -n1)
+          if [[ "$LATEST_TAG_NAME" != "$current_tag" && "$LATEST_TAG_NAME" == "$newest_tag" ]]; then
+            echo "needs_update=true" >> "$GITHUB_ENV"
           fi
 
-      - name: Setup Golang
+      - name: Set up Go
         if: env.needs_update == 'true'
-        uses: actions/setup-go@v5.4.0
+        uses: actions/setup-go@v7
         with:
-          go-version: 'stable'
+          go-version: stable
+          check-latest: true
 
-      - name: Update and commit changes
+      - name: Update Go dependencies
         if: env.needs_update == 'true'
         run: |
-          # Sync Go version from upstream go.mod
-          EXTERNAL_REPO="XTLS/Xray-core"
-          GO_VERSION=$(curl -s https://raw.githubusercontent.com/$EXTERNAL_REPO/${{ env.LATEST_TAG_NAME }}/go.mod | awk '/^go / {print $2; exit}')
-          if [ -n "$GO_VERSION" ]; then
-            echo "Syncing Go version to $GO_VERSION"
-            go mod edit -go=$GO_VERSION
-          else
-            echo "Failed to detect Go version from upstream go.mod"
-          fi
-
-          go get github.com/xtls/xray-core@${{ env.LATEST_TAG_SHA }}
-          go get golang.org/x/mobile@latest
-          
-          # Clean up and verify module dependencies
-          go mod tidy -v
-          
-          # Show changes
-          git diff
+          go_version=$(curl -fsSL "https://raw.githubusercontent.com/XTLS/Xray-core/$LATEST_TAG_SHA/go.mod" | awk '$1 == "go" { print $2 }')
+          [[ "$go_version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          go mod edit -go="$go_version"
+          go get "github.com/xtls/xray-core@$LATEST_TAG_SHA" golang.org/x/mobile@latest
+          go mod tidy
+          go test ./...
 
       - name: Commit and push changes
-        id: auto-commit-action
+        id: commit
         if: env.needs_update == 'true'
-        uses: stefanzweifel/git-auto-commit-action@v5.1.0
+        uses: stefanzweifel/git-auto-commit-action@v7
         with:
           commit_message: Updating xray-core to ${{ env.LATEST_TAG_NAME }} ${{ env.LATEST_TAG_SHA }}
-          tagging_message: ${{ env.LATEST_TAG_NAME }}
+          file_pattern: go.mod go.sum
+          tag_name: ${{ env.LATEST_TAG_NAME }}
 
-      - name: Trigger build
-        if: env.needs_update == 'true' && steps.auto-commit-action.outputs.changes_detected == 'true'
-        run: |
-          curl -X POST \
-            -H "Accept: application/vnd.github.v3+json" \
-            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/dispatches \
-            -d "{
-              \"ref\": \"main\",
-              \"inputs\": {
-                \"release_tag\": \"${{ env.LATEST_TAG_NAME }}\"
-              }
-            }"
+      - name: Dispatch release build
+        if: env.needs_update == 'true' && steps.commit.outputs.changes_detected == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run main.yml --repo "$GITHUB_REPOSITORY" --ref "$LATEST_TAG_NAME" -f "release_tag=$LATEST_TAG_NAME"
