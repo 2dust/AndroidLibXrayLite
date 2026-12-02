@@ -156,18 +156,37 @@ func (x *CoreController) doStartLoop(configContent string) error {
 		return fmt.Errorf("config error: %w", err)
 	}
 
-	x.coreInstance, err = core.New(config)
+	instance, err := core.New(config)
 	if err != nil {
 		return fmt.Errorf("core init failed: %w", err)
 	}
-	x.statsManager = x.coreInstance.GetFeature(corestats.ManagerType()).(corestats.Manager)
+	keepInstance := false
+	defer func() {
+		if !keepInstance {
+			if err := instance.Close(); err != nil {
+				log.Printf("core cleanup error: %v", err)
+			}
+		}
+	}()
+
+	var statsManager corestats.Manager
+	if feature := instance.GetFeature(corestats.ManagerType()); feature != nil {
+		var ok bool
+		statsManager, ok = feature.(corestats.Manager)
+		if !ok {
+			return fmt.Errorf("core init failed: stats feature has unexpected type %T", feature)
+		}
+	}
 
 	log.Println("starting core...")
-	x.IsRunning = true
-	if err := x.coreInstance.Start(); err != nil {
-		x.doShutdown()
+	if err := instance.Start(); err != nil {
 		return fmt.Errorf("startup failed: %w", err)
 	}
+
+	x.coreInstance = instance
+	x.statsManager = statsManager
+	x.IsRunning = true
+	keepInstance = true
 
 	x.CallbackHandler.Startup()
 	x.CallbackHandler.OnEmitStatus(0, "Started successfully, running")
