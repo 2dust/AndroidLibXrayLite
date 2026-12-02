@@ -2,6 +2,7 @@ package libv2ray
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -180,6 +181,49 @@ func TestDownloadUrlToFileFailureDoesNotPublishHeadersOrBody(t *testing.T) {
 				t.Fatalf("temporary files leaked: %v, error = %v", files, err)
 			}
 		})
+	}
+}
+
+func TestCopyCoreResponseBodyLimit(t *testing.T) {
+	const limit = 8
+	for _, tc := range []struct {
+		name, body, want string
+		length           int64
+		wantError        bool
+	}{
+		{"exact limit", "12345678", "12345678", -1, false},
+		{"unknown length over limit", "123456789", "12345678", -1, true},
+		{"declared length over limit", "123456789", "", 9, true},
+		{"truncated response", "123", "123", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{
+				Body:          io.NopCloser(strings.NewReader(tc.body)),
+				ContentLength: tc.length,
+			}
+			var dst strings.Builder
+			if err := copyCoreResponseBody(&dst, resp, limit); (err != nil) != tc.wantError || dst.String() != tc.want {
+				t.Fatalf("body = %q, error = %v", dst.String(), err)
+			}
+		})
+	}
+}
+
+func TestOversizedCoreDownloadPreservesDestination(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "asset")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	resp := &http.Response{Body: io.NopCloser(strings.NewReader("123456789")), ContentLength: -1}
+	if err := saveCoreResponseFile(resp, path, 8); err == nil {
+		t.Fatal("accepted an oversized download")
+	}
+	if body, err := os.ReadFile(path); err != nil || string(body) != "original" {
+		t.Fatalf("previous body = %q, error = %v", body, err)
+	}
+	if files, err := os.ReadDir(directory); err != nil || len(files) != 1 {
+		t.Fatalf("temporary files leaked: %v, error = %v", files, err)
 	}
 }
 

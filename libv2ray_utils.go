@@ -160,7 +160,13 @@ func configuredBalancerFallbacks(config *core.Config) map[string]string {
 	return fallbacks
 }
 
+const (
+	maxCoreTextResponseBytes = 4 << 20
+	maxCoreFileResponseBytes = 500 << 20
+)
+
 // GetUrlContent retrieves a URL through the requested outbound of the current core instance.
+// The response body is limited to 4 MiB.
 func (x *CoreController) GetUrlContent(url string, outboundTag string) (string, error) {
 	resp, err := x.getURL(url, outboundTag, "", 5*time.Second)
 	if err != nil {
@@ -168,11 +174,11 @@ func (x *CoreController) GetUrlContent(url string, outboundTag string) (string, 
 	}
 	defer resp.Body.Close()
 
-	content, err := io.ReadAll(resp.Body)
-	if err != nil {
+	var content strings.Builder
+	if err := copyCoreResponseBody(&content, resp, maxCoreTextResponseBytes); err != nil {
 		return "", fmt.Errorf("failed to read response body: %w", err)
 	}
-	return string(content), nil
+	return content.String(), nil
 }
 
 // DownloadUrlToFile downloads a URL through the requested outbound of the
@@ -184,7 +190,7 @@ func (x *CoreController) DownloadUrlToFile(url string, outboundTag string, heade
 
 // DownloadUrlToFileWithHeaders downloads a URL and returns the final response
 // headers as a JSON object of string arrays, only after the file is complete.
-// It uses the same outbound routing and transactional file replacement as DownloadUrlToFile.
+// File downloads are limited to 500 MiB and replace the destination only on success.
 func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis int64) (string, error) {
 	if filePath == "" {
 		return "", errors.New("file path is empty")
@@ -204,10 +210,16 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 	if err != nil {
 		return "", fmt.Errorf("failed to encode response headers: %w", err)
 	}
+	if err := saveCoreResponseFile(resp, filePath, maxCoreFileResponseBytes); err != nil {
+		return "", err
+	}
+	return string(responseHeaders), nil
+}
 
+func saveCoreResponseFile(resp *http.Response, filePath string, limit int64) error {
 	file, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".*")
 	if err != nil {
-		return "", fmt.Errorf("failed to create temporary file: %w", err)
+		return fmt.Errorf("failed to create temporary file: %w", err)
 	}
 	temporaryPath := file.Name()
 	closed := false
@@ -218,21 +230,40 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 		_ = os.Remove(temporaryPath)
 	}()
 
-	written, err := io.Copy(file, resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("failed to write response body: %w", err)
-	}
-	if resp.ContentLength >= 0 && written != resp.ContentLength {
-		return "", fmt.Errorf("response length mismatch: expected %d bytes, got %d", resp.ContentLength, written)
+	if err := copyCoreResponseBody(file, resp, limit); err != nil {
+		return fmt.Errorf("failed to write response body: %w", err)
 	}
 	if err = file.Close(); err != nil {
-		return "", fmt.Errorf("failed to close temporary file: %w", err)
+		return fmt.Errorf("failed to close temporary file: %w", err)
 	}
 	closed = true
 	if err = os.Rename(temporaryPath, filePath); err != nil {
-		return "", fmt.Errorf("failed to replace destination file: %w", err)
+		return fmt.Errorf("failed to replace destination file: %w", err)
 	}
-	return string(responseHeaders), nil
+	return nil
+}
+
+func copyCoreResponseBody(dst io.Writer, resp *http.Response, limit int64) error {
+	if resp.ContentLength > limit {
+		return fmt.Errorf("response exceeds %d-byte limit", limit)
+	}
+	written, err := io.Copy(dst, io.LimitReader(resp.Body, limit))
+	if err != nil {
+		return err
+	}
+	if written == limit {
+		// Check for more data without writing past the limit or truncating a successful response.
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
+			return fmt.Errorf("response exceeds %d-byte limit", limit)
+		} else if err != io.EOF {
+			return err
+		}
+	}
+	if resp.ContentLength >= 0 && written != resp.ContentLength {
+		return fmt.Errorf("response length mismatch: expected %d bytes, got %d", resp.ContentLength, written)
+	}
+	return nil
 }
 
 func (x *CoreController) getURL(url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
