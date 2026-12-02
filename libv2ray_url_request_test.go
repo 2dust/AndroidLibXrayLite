@@ -3,6 +3,7 @@ package libv2ray
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	corenet "github.com/xtls/xray-core/common/net"
 	core "github.com/xtls/xray-core/core"
+	coredns "github.com/xtls/xray-core/features/dns"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
@@ -40,13 +43,15 @@ func TestCoreRequestRedirectOriginPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, from, to string
 		keepHeaders    bool
+		checkPublic    bool
 	}{
-		{"same origin", "https://origin.invalid/source", "https://ORIGIN.invalid:443/next", true},
-		{"unrelated origin", "https://origin.invalid/source", "https://other.invalid/next", false},
-		{"subdomain", "https://origin.invalid/source", "https://child.origin.invalid/next", false},
-		{"different port", "https://origin.invalid/source", "https://origin.invalid:8443/next", false},
-		{"scheme upgrade", "http://origin.invalid/source", "https://origin.invalid/next", false},
-		{"cross-origin userinfo", "https://origin.invalid/source", "https://placeholder@other.invalid/next", false},
+		{"same origin", "https://origin.invalid/source", "https://ORIGIN.invalid:443/next", true, true},
+		{"same IP origin", "http://127.0.0.1/source", "http://127.0.0.1/next", true, false},
+		{"unrelated origin", "https://origin.invalid/source", "https://other.invalid/next", false, true},
+		{"subdomain", "https://origin.invalid/source", "https://child.origin.invalid/next", false, true},
+		{"different port", "https://origin.invalid/source", "https://origin.invalid:8443/next", false, true},
+		{"scheme upgrade", "http://origin.invalid/source", "https://origin.invalid/next", false, true},
+		{"cross-origin userinfo", "https://origin.invalid/source", "https://placeholder@other.invalid/next", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			original := redirectTestRequest(t, tc.from)
@@ -72,6 +77,9 @@ func TestCoreRequestRedirectOriginPolicy(t *testing.T) {
 			}
 			if next.Header.Get("Referer") != "" {
 				t.Fatal("redirect retained an automatically generated Referer")
+			}
+			if got := next.Context().Value(publicCoreRedirectKey{}) == true; got != tc.checkPublic {
+				t.Fatalf("check public destination = %v, want %v", got, tc.checkPublic)
 			}
 		})
 	}
@@ -99,6 +107,50 @@ func redirectTestRequest(t *testing.T, target string) *http.Request {
 		t.Fatal(err)
 	}
 	return req
+}
+
+func TestPublicCoreRedirectIP(t *testing.T) {
+	for _, address := range []string{
+		"0.0.0.1", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "198.18.0.1",
+		"::1", "::ffff:192.168.1.1", "fc00::1", "fe80::1", "64:ff9b::a00:1", "2002:a00:1::1",
+	} {
+		if isPublicCoreRedirectIP(net.ParseIP(address)) {
+			t.Errorf("%s was treated as a public address", address)
+		}
+	}
+	for _, address := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
+		if !isPublicCoreRedirectIP(net.ParseIP(address)) {
+			t.Errorf("%s was rejected as a public address", address)
+		}
+	}
+}
+
+func TestResolvePublicCoreRedirect(t *testing.T) {
+	controller := testHTTPControllerWithConfig(t, `{
+		"log":{"loglevel":"none"},
+		"dns":{"hosts":{"public.invalid":["192.168.1.1","1.1.1.1"],"private.invalid":"192.168.1.1"}},
+		"outbounds":[{"protocol":"freedom","tag":"proxy"}]
+	}`)
+	configured := controller.coreInstance.GetFeature(coredns.ClientType()).(coredns.Client)
+	implicit := testHTTPController(t).coreInstance.GetFeature(coredns.ClientType()).(coredns.Client)
+	for _, tc := range []struct {
+		host, want string
+		resolver   coredns.Client
+		wantError  error
+	}{
+		{"1.1.1.1", "1.1.1.1", nil, nil},
+		{"192.168.1.1", "", nil, errPrivateCoreRedirect},
+		{"public.invalid", "1.1.1.1", configured, nil},
+		{"private.invalid", "", configured, errPrivateCoreRedirect},
+		{"public.invalid", "", implicit, errUnresolvedCoreRedirect},
+	} {
+		resolved, err := resolvePublicCoreRedirect(corenet.ParseAddress(tc.host), tc.resolver)
+		if err != tc.wantError {
+			t.Errorf("resolve %s: error = %v, want %v", tc.host, err, tc.wantError)
+		} else if err == nil && (!resolved.Family().IsIP() || resolved.String() != tc.want) {
+			t.Errorf("resolve %s: address = %v, want IP %s", tc.host, resolved, tc.want)
+		}
+	}
 }
 
 func TestDownloadUrlToFileWithHeaders(t *testing.T) {

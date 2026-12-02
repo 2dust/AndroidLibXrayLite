@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +21,8 @@ import (
 	"github.com/xtls/xray-core/common/serial"
 	coresession "github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
+	coredns "github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/dns/localdns"
 	coreoutbound "github.com/xtls/xray-core/features/outbound"
 	corerouting "github.com/xtls/xray-core/features/routing"
 	corestats "github.com/xtls/xray-core/features/stats"
@@ -287,6 +290,16 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 			if err != nil {
 				return nil, err
 			}
+			if ctx.Value(publicCoreRedirectKey{}) == true {
+				resolver, _ := inst.GetFeature(coredns.ClientType()).(coredns.Client)
+				dest.Address, err = resolvePublicCoreRedirect(dest.Address, resolver)
+				if err != nil {
+					return nil, err
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
 			return core.Dial(ctx, inst, dest)
 		},
@@ -310,9 +323,11 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, errInsecureCoreRedirect) {
-			// net/http wraps this error with the potentially sensitive redirect URL.
-			return nil, errInsecureCoreRedirect
+		// net/http wraps policy errors with the potentially sensitive redirect URL.
+		for _, policyError := range []error{errInsecureCoreRedirect, errPrivateCoreRedirect, errUnresolvedCoreRedirect} {
+			if errors.Is(err, policyError) {
+				return nil, policyError
+			}
 		}
 		return nil, err
 	}
@@ -327,7 +342,13 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	return resp, nil
 }
 
-var errInsecureCoreRedirect = errors.New("HTTPS to HTTP redirect is not allowed")
+var (
+	errInsecureCoreRedirect   = errors.New("HTTPS to HTTP redirect is not allowed")
+	errPrivateCoreRedirect    = errors.New("redirect destination is not public")
+	errUnresolvedCoreRedirect = errors.New("redirect destination could not be resolved with configured Xray DNS")
+)
+
+type publicCoreRedirectKey struct{}
 
 func checkCoreRequestRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
@@ -340,7 +361,8 @@ func checkCoreRequestRedirect(req *http.Request, via []*http.Request) error {
 	// Use only the caller's original headers. net/http adds a Referer that can
 	// contain subscription tokens and does not recognize arbitrary auth headers.
 	original := via[0]
-	if sameHTTPOrigin(original.URL, req.URL) {
+	sameOrigin := sameHTTPOrigin(original.URL, req.URL)
+	if sameOrigin {
 		req.Header = original.Header.Clone()
 		req.Host = original.Host
 	} else {
@@ -348,7 +370,67 @@ func checkCoreRequestRedirect(req *http.Request, via []*http.Request) error {
 		req.Host = req.URL.Host
 		req.URL.User = nil
 	}
+	// The caller explicitly supplied an IP literal at this origin. Only that
+	// exact origin can keep using it without resolving or checking a new target.
+	if !sameOrigin || net.ParseIP(original.URL.Hostname()) == nil {
+		*req = *req.WithContext(context.WithValue(req.Context(), publicCoreRedirectKey{}, true))
+	}
 	return nil
+}
+
+func resolvePublicCoreRedirect(address corenet.Address, resolver coredns.Client) (corenet.Address, error) {
+	if address.Family().IsIP() {
+		if !isPublicCoreRedirectIP(address.IP()) {
+			return nil, errPrivateCoreRedirect
+		}
+		return address, nil
+	}
+
+	// Do not introduce a system DNS lookup when the core has no DNS configuration.
+	if _, implicitLocalDNS := resolver.(*localdns.Client); resolver == nil || implicitLocalDNS {
+		return nil, errUnresolvedCoreRedirect
+	}
+	ips, _, err := resolver.LookupIP(address.Domain(), coredns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	if err != nil || len(ips) == 0 {
+		return nil, errUnresolvedCoreRedirect
+	}
+	for _, ip := range ips {
+		if isPublicCoreRedirectIP(ip) {
+			// Dial this exact IP through Xray while net/http keeps the URL host
+			// for TLS verification. Passing the hostname could resolve it again.
+			return corenet.IPAddress(ip), nil
+		}
+	}
+	return nil, errPrivateCoreRedirect
+}
+
+var nonPublicCoreRedirectPrefixes = [...]netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"), // Shared address space
+	netip.MustParsePrefix("198.18.0.0/15"), // Benchmarking and fake DNS
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),        // Deprecated IPv4-compatible addresses
+	netip.MustParsePrefix("64:ff9b::/96"), // IPv4 translation
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2001::/32"), // Teredo
+	netip.MustParsePrefix("2002::/16"), // 6to4
+}
+
+func isPublicCoreRedirectIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return false
+	}
+	for _, prefix := range nonPublicCoreRedirectPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
