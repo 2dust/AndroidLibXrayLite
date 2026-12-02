@@ -35,6 +35,71 @@ func TestApplyRequestHeaders(t *testing.T) {
 	}
 }
 
+func TestCoreRequestRedirectOriginPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		keepHeaders    bool
+	}{
+		{"same origin", "https://origin.invalid/source", "https://ORIGIN.invalid:443/next", true},
+		{"unrelated origin", "https://origin.invalid/source", "https://other.invalid/next", false},
+		{"subdomain", "https://origin.invalid/source", "https://child.origin.invalid/next", false},
+		{"different port", "https://origin.invalid/source", "https://origin.invalid:8443/next", false},
+		{"scheme upgrade", "http://origin.invalid/source", "https://origin.invalid/next", false},
+		{"cross-origin userinfo", "https://origin.invalid/source", "https://placeholder@other.invalid/next", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := redirectTestRequest(t, tc.from)
+			original.Header.Set("Authorization", "test-only")
+			original.Header.Set("X-Subscription-Key", "test-only")
+			original.Host = "custom.invalid"
+
+			next := redirectTestRequest(t, tc.to)
+			next.Header = original.Header.Clone()
+			next.Header.Set("Referer", original.URL.String())
+			next.Host = original.Host
+
+			if err := checkCoreRequestRedirect(next, []*http.Request{original}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.keepHeaders {
+				if next.Header.Get("Authorization") != "test-only" ||
+					next.Header.Get("X-Subscription-Key") != "test-only" || next.Host != original.Host {
+					t.Fatal("redirect to the original origin lost its request headers")
+				}
+			} else if len(next.Header) != 0 || next.Host != next.URL.Host || next.URL.User != nil {
+				t.Fatal("redirect to a different origin retained request headers or userinfo")
+			}
+			if next.Header.Get("Referer") != "" {
+				t.Fatal("redirect retained an automatically generated Referer")
+			}
+		})
+	}
+}
+
+func TestCoreRequestRedirectRejectsDowngradeAndExcessHops(t *testing.T) {
+	secure := redirectTestRequest(t, "https://origin.invalid/path")
+	insecure := redirectTestRequest(t, "http://origin.invalid/path")
+	if err := checkCoreRequestRedirect(insecure, []*http.Request{secure}); err != errInsecureCoreRedirect {
+		t.Fatalf("downgrade error = %v, want %v", err, errInsecureCoreRedirect)
+	}
+	via := make([]*http.Request, 10)
+	for i := range via {
+		via[i] = secure
+	}
+	if err := checkCoreRequestRedirect(secure, via); err == nil {
+		t.Fatal("accepted a redirect beyond the hop limit")
+	}
+}
+
+func redirectTestRequest(t *testing.T, target string) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
 func TestDownloadUrlToFileWithHeaders(t *testing.T) {
 	controller := testHTTPController(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +108,7 @@ func TestDownloadUrlToFileWithHeaders(t *testing.T) {
 			http.Redirect(w, r, "/subscription", http.StatusFound)
 			return
 		}
-		if r.Header.Get("X-Test") != "request" {
+		if r.Header.Get("X-Test") != "request" || r.Referer() != "" {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}

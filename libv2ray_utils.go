@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -271,8 +272,17 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 		applyRequestHeaders(req, headers)
 	}
 
-	resp, err := (&http.Client{Transport: tr, Timeout: timeout}).Do(req)
+	client := &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: checkCoreRequestRedirect,
+	}
+	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(err, errInsecureCoreRedirect) {
+			// net/http wraps this error with the potentially sensitive redirect URL.
+			return nil, errInsecureCoreRedirect
+		}
 		return nil, err
 	}
 
@@ -284,6 +294,43 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	}
 
 	return resp, nil
+}
+
+var errInsecureCoreRedirect = errors.New("HTTPS to HTTP redirect is not allowed")
+
+func checkCoreRequestRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[len(via)-1].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errInsecureCoreRedirect
+	}
+
+	// Use only the caller's original headers. net/http adds a Referer that can
+	// contain subscription tokens and does not recognize arbitrary auth headers.
+	original := via[0]
+	if sameHTTPOrigin(original.URL, req.URL) {
+		req.Header = original.Header.Clone()
+		req.Host = original.Host
+	} else {
+		req.Header = nil
+		req.Host = req.URL.Host
+		req.URL.User = nil
+	}
+	return nil
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
 
 func applyRequestHeaders(req *http.Request, headers map[string]string) {
