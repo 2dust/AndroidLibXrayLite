@@ -171,7 +171,24 @@ const (
 // GetUrlContent retrieves a URL through the requested outbound of the current core instance.
 // The response body is limited to 4 MiB.
 func (x *CoreController) GetUrlContent(url string, outboundTag string) (string, error) {
-	resp, err := x.getURL(url, outboundTag, "", 5*time.Second)
+	if outboundTag == "" {
+		return "", errors.New("outbound tag is empty")
+	}
+	return x.getURLContent(url, outboundTag, "")
+}
+
+// GetRoutedUrlContent uses the running core's routing rules, as MeasureDelay does.
+func (x *CoreController) GetRoutedUrlContent(rawURL, headersJSON string) (string, error) {
+	content, err := x.getURLContent(rawURL, "", headersJSON)
+	var requestError *url.Error
+	if errors.As(err, &requestError) {
+		return "", requestError.Err
+	}
+	return content, err
+}
+
+func (x *CoreController) getURLContent(url, outboundTag, headersJSON string) (string, error) {
+	resp, err := x.getURL(context.Background(), url, outboundTag, headersJSON, 5*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -195,15 +212,22 @@ func (x *CoreController) DownloadUrlToFile(url string, outboundTag string, heade
 // headers as a JSON object of string arrays, only after the file is complete.
 // File downloads are limited to 500 MiB and replace the destination only on success.
 func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag string, headersJSON string, filePath string, timeoutMillis int64) (string, error) {
-	if filePath == "" {
-		return "", errors.New("file path is empty")
-	}
 	timeout := time.Duration(timeoutMillis) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 
-	resp, err := x.getURL(url, outboundTag, headersJSON, timeout)
+	return x.downloadURLToFile(context.Background(), url, outboundTag, headersJSON, filePath, timeout, nil)
+}
+
+func (x *CoreController) downloadURLToFile(ctx context.Context, url, outboundTag, headersJSON, filePath string, timeout time.Duration, progress func()) (string, error) {
+	if filePath == "" {
+		return "", errors.New("file path is empty")
+	}
+	if outboundTag == "" {
+		return "", errors.New("outbound tag is empty")
+	}
+	resp, err := x.getURL(ctx, url, outboundTag, headersJSON, timeout)
 	if err != nil {
 		return "", err
 	}
@@ -213,13 +237,16 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 	if err != nil {
 		return "", fmt.Errorf("failed to encode response headers: %w", err)
 	}
-	if err := saveCoreResponseFile(resp, filePath, maxCoreFileResponseBytes); err != nil {
+	if progress != nil {
+		resp.Body = assetProgressReader{ReadCloser: resp.Body, progress: progress}
+	}
+	if err := saveCoreResponseFile(ctx, resp, filePath, maxCoreFileResponseBytes); err != nil {
 		return "", err
 	}
 	return string(responseHeaders), nil
 }
 
-func saveCoreResponseFile(resp *http.Response, filePath string, limit int64) error {
+func saveCoreResponseFile(ctx context.Context, resp *http.Response, filePath string, limit int64) error {
 	file, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".*")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary file: %w", err)
@@ -240,6 +267,9 @@ func saveCoreResponseFile(resp *http.Response, filePath string, limit int64) err
 		return fmt.Errorf("failed to close temporary file: %w", err)
 	}
 	closed = true
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = os.Rename(temporaryPath, filePath); err != nil {
 		return fmt.Errorf("failed to replace destination file: %w", err)
 	}
@@ -269,7 +299,7 @@ func copyCoreResponseBody(dst io.Writer, resp *http.Response, limit int64) error
 	return nil
 }
 
-func (x *CoreController) getURL(url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
+func (x *CoreController) getURL(ctx context.Context, url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
 	x.coreMutex.Lock()
 	inst := x.coreInstance
 	running := x.IsRunning
@@ -278,13 +308,8 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 	if !running || inst == nil {
 		return nil, errors.New("core is not running")
 	}
-	if outboundTag == "" {
-		return nil, errors.New("outbound tag is empty")
-	}
-
 	tr := &http.Transport{
-		TLSHandshakeTimeout: 5 * time.Second,
-		DisableKeepAlives:   true,
+		DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
@@ -300,11 +325,16 @@ func (x *CoreController) getURL(url string, outboundTag string, headersJSON stri
 					return nil, err
 				}
 			}
-			ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
+			if outboundTag != "" {
+				ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
+			}
 			return core.Dial(ctx, inst, dest)
 		},
 	}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if timeout > 0 {
+		tr.TLSHandshakeTimeout = 5 * time.Second
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}

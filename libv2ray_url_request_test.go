@@ -1,7 +1,9 @@
 package libv2ray
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -9,13 +11,116 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corenet "github.com/xtls/xray-core/common/net"
 	core "github.com/xtls/xray-core/core"
 	coredns "github.com/xtls/xray-core/features/dns"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
+
+type assetObserverFunc func() bool
+
+func (f assetObserverFunc) IsActive() bool { return f() }
+
+func TestAssetDownloadKeepsReadingWhileBytesArrive(t *testing.T) {
+	controller := testHTTPController(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "8")
+		for i := range 8 {
+			if i > 0 {
+				time.Sleep(90 * time.Millisecond)
+			}
+			_, _ = io.WriteString(w, "a")
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+
+	path := filepath.Join(t.TempDir(), "geosite.dat")
+	start := time.Now()
+	if err := controller.DownloadAssetToFile(server.URL, "proxy", "", path, 400, assetObserverFunc(func() bool { return true })); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) <= 400*time.Millisecond {
+		t.Fatal("test transfer did not outlast the stall window")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "aaaaaaaa" {
+		t.Fatalf("download = %q, error = %v", got, err)
+	}
+}
+
+func TestAssetDownloadPreservesTheInstalledFileOnStallOrCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cancel  bool
+		wantErr error
+	}{
+		{"stalled", false, errAssetDownloadStalled},
+		{"canceled", true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controller := testHTTPController(t)
+			var active atomic.Bool
+			active.Store(true)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", "2")
+				_, _ = io.WriteString(w, "a")
+				w.(http.Flusher).Flush()
+				if tc.cancel {
+					active.Store(false)
+				}
+				select {
+				case <-r.Context().Done():
+				case <-time.After(time.Second):
+				}
+			}))
+			defer server.Close()
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "geosite.dat")
+			if err := os.WriteFile(path, []byte("previous"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := controller.DownloadAssetToFile(server.URL, "proxy", "", path, 400, assetObserverFunc(active.Load))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("download error = %v, want %v", err, tc.wantErr)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != "previous" {
+				t.Fatalf("installed asset = %q, error = %v", got, err)
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatalf("unexpected files after cancellation: %v, error = %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestConnectionEndpointLookupUsesTheConfiguredRoute(t *testing.T) {
+	controller := testHTTPControllerWithConfig(t, `{
+		"log":{"loglevel":"none"},
+		"outbounds":[{"protocol":"blackhole","tag":"blocked"},{"protocol":"freedom","tag":"actual-route"}],
+		"routing":{"rules":[{"type":"field","ip":["127.0.0.1"],"outboundTag":"actual-route"}]}
+	}`)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() != "v2rayNG/test" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = io.WriteString(w, `{"country_code":"US","ip":"203.0.113.8"}`)
+	}))
+	defer server.Close()
+
+	if _, err := controller.GetUrlContent(server.URL, "proxy"); err == nil {
+		t.Fatal("explicit request unexpectedly found an outbound tagged proxy")
+	}
+	got, err := controller.GetRoutedUrlContent(server.URL, `{"User-Agent":"v2rayNG/test"}`)
+	if err != nil || got != `{"country_code":"US","ip":"203.0.113.8"}` {
+		t.Fatalf("routed endpoint response = %q, error = %v", got, err)
+	}
+}
 
 func TestApplyRequestHeaders(t *testing.T) {
 	req, err := http.NewRequest(http.MethodGet, "https://example.com", nil)
@@ -268,7 +373,7 @@ func TestOversizedCoreDownloadPreservesDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := &http.Response{Body: io.NopCloser(strings.NewReader("123456789")), ContentLength: -1}
-	if err := saveCoreResponseFile(resp, path, 8); err == nil {
+	if err := saveCoreResponseFile(context.Background(), resp, path, 8); err == nil {
 		t.Fatal("accepted an oversized download")
 	}
 	if body, err := os.ReadFile(path); err != nil || string(body) != "original" {
