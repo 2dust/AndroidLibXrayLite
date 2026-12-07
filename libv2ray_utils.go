@@ -22,13 +22,15 @@ import (
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
 // Returns an empty string if the stats manager is not initialized or no counters exist.
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
-	if x.statsManager == nil {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	x.statsManager.VisitCounters(func(name string, counter corestats.Counter) bool {
+	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
@@ -59,7 +61,10 @@ func (x *CoreController) MeasureDelay(url string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	return measureInstDelay(ctx, x.coreInstance, url)
+	x.mu.Lock()
+	instance := x.instance
+	x.mu.Unlock()
+	return measureInstDelay(ctx, instance, url)
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
