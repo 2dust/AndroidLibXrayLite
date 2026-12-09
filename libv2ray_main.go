@@ -1,6 +1,7 @@
 package libv2ray
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -33,6 +34,9 @@ type CoreController struct {
 	callback      CoreCallbackHandler
 	instance      *core.Instance
 	stats         corestats.Manager
+	probeContext  context.Context
+	cancelProbes  context.CancelFunc
+	probes        sync.WaitGroup
 	notifications []lifecycleNotification
 	notifying     bool
 }
@@ -141,6 +145,7 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) error {
 		return err
 	}
 	x.instance = instance
+	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
 	x.stats, _ = instance.GetFeature(corestats.ManagerType()).(corestats.Manager)
 	x.queueNotification(true)
 	return nil
@@ -153,6 +158,11 @@ func (x *CoreController) StopLoop() error {
 	if x.instance == nil {
 		return nil
 	}
+
+	// Keep new probes out until the active probes release the instance.
+	x.cancelProbes()
+	x.probes.Wait()
+	x.probeContext, x.cancelProbes = nil, nil
 
 	if err := x.instance.Close(); err != nil {
 		log.Printf("core shutdown error: %v", err)
