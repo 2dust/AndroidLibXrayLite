@@ -8,14 +8,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	coreapplog "github.com/xtls/xray-core/app/log"
+	corestats "github.com/xtls/xray-core/app/stats"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
+	"github.com/xtls/xray-core/proxy"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
+	"google.golang.org/protobuf/proto"
 )
 
 // Constants for environment variables
@@ -33,12 +36,14 @@ type CoreController struct {
 	mu            sync.Mutex
 	callback      CoreCallbackHandler
 	instance      *core.Instance
-	stats         corestats.Manager
+	stats         *atomic.Pointer[corestats.Instance]
 	probeContext  context.Context
 	cancelProbes  context.CancelFunc
 	probes        sync.WaitGroup
 	notifications []lifecycleNotification
 	notifying     bool
+
+	balancerFallbacks map[string]string
 }
 
 type lifecycleNotification struct {
@@ -90,19 +95,30 @@ func InitCoreEnv(envPath string, key string) {
 	mobileAssetsEnabled.Store(true)
 }
 
-// NewCoreController initializes and returns a new CoreController instance
-// Sets up the console log handler and associates it with the provided callback handler
-func NewCoreController(s CoreCallbackHandler) *CoreController {
-	// Register custom logger
-	if err := coreapplog.RegisterHandlerCreator(
-		coreapplog.LogType_Console,
-		func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
-			return corecommlog.NewLogger(createStdoutLogWriter()), nil
-		},
-	); err != nil {
-		log.Printf("Failed to register log handler: %v", err)
+type statsKey struct{}
+
+func init() {
+	coreapplog.HandlerCreators[coreapplog.LogType_Console] = func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
+		return corecommlog.NewLogger(createStdoutLogWriter()), nil
 	}
 
+	// Xray exposes the instance's stats manager only to its constructors.
+	// Wrap the factories once, before any handlers exist. Keep the pointer
+	// local to each run, including outbounds added later through the API.
+	for name, creator := range core.ProxyOutbounds {
+		build := creator.Build
+		creator.Build = func(ctx context.Context, cfg proto.Message, deps proxy.Dependencies) (proxy.Outbound, error) {
+			if stats, ok := ctx.Value(statsKey{}).(*atomic.Pointer[corestats.Instance]); ok {
+				stats.Store(deps.Stats)
+			}
+			return build(ctx, cfg, deps)
+		}
+		core.ProxyOutbounds[name] = creator
+	}
+}
+
+// NewCoreController initializes and returns a new controller.
+func NewCoreController(s CoreCallbackHandler) *CoreController {
 	return &CoreController{callback: s}
 }
 
@@ -140,13 +156,15 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) error {
 		return nil
 	}
 
-	instance, err := startCore(configContent, tunFd)
+	stats := new(atomic.Pointer[corestats.Instance])
+	ctx := context.WithValue(context.Background(), statsKey{}, stats)
+	instance, err := x.startCore(ctx, configContent, tunFd)
 	if err != nil {
 		return err
 	}
 	x.instance = instance
 	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
-	x.stats, _ = instance.GetFeature(corestats.ManagerType()).(corestats.Manager)
+	x.stats = stats
 	x.queueNotification(true)
 	return nil
 }
@@ -168,6 +186,7 @@ func (x *CoreController) StopLoop() error {
 		log.Printf("core shutdown error: %v", err)
 	}
 	x.instance, x.stats = nil, nil
+	x.balancerFallbacks = nil
 	x.queueNotification(false)
 	return nil
 }
@@ -224,7 +243,7 @@ func ReconcileBrowserDialer(dialerAddr string) {
 	browser_dialer.Reload()
 }
 
-func startCore(configContent string, tunFd int32) (*core.Instance, error) {
+func (x *CoreController) startCore(ctx context.Context, configContent string, tunFd int32) (*core.Instance, error) {
 	coreInitMu.Lock()
 	defer coreInitMu.Unlock()
 
@@ -235,7 +254,7 @@ func startCore(configContent string, tunFd int32) (*core.Instance, error) {
 
 	// Xray reads this process-wide descriptor when starting its TUN inbound.
 	setEnvVariable(tunFdKey, strconv.FormatInt(int64(tunFd), 10))
-	instance, err := core.New(config)
+	instance, err := core.NewWithContext(ctx, config)
 	if err != nil {
 		return nil, fmt.Errorf("core init failed: %w", err)
 	}
@@ -245,6 +264,7 @@ func startCore(configContent string, tunFd int32) (*core.Instance, error) {
 		}
 		return nil, fmt.Errorf("startup failed: %w", err)
 	}
+	x.balancerFallbacks = configuredBalancerFallbacks(config)
 	return instance, nil
 }
 
