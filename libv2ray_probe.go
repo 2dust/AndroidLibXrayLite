@@ -12,11 +12,9 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/app/observatory"
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/app/router"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/extension"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/infra/conf"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	"google.golang.org/protobuf/proto"
@@ -222,7 +220,7 @@ func probeTargets(manager outbound.Manager, router *conf.RouterConfig, groups []
 		if rule == nil || rule.FallbackTag != "" || (rule.Strategy.Type != "leastping" && rule.Strategy.Type != "leastload") {
 			return nil, fmt.Errorf("unsupported probe balancer %q", group.BalancerTag)
 		}
-		candidates := manager.(outbound.HandlerSelector).Select(rule.Selectors)
+		candidates := manager.Select(rule.Selectors)
 		outsideGroup := func(tag string) bool { return tags[tag] != group }
 		if len(candidates) != group.remaining || slices.ContainsFunc(candidates, outsideGroup) {
 			return nil, fmt.Errorf("probe targets do not match balancer %q", rule.Tag)
@@ -238,23 +236,17 @@ type probeResults struct {
 	observation observatory.ObservationResult
 }
 
-func (*probeResults) Type() any    { return extension.ObservatoryType() }
-func (*probeResults) Start() error { return nil }
-func (*probeResults) Close() error { return nil }
 func (r *probeResults) GetObservation(context.Context) (proto.Message, error) {
 	return &r.observation, nil
 }
 
-func (r *probeResults) init(inst *core.Instance, routingConfig *conf.RouterConfig) error {
+func (r *probeResults) init(ctx context.Context, inst *core.Instance, routingConfig *conf.RouterConfig) error {
 	cfg, err := (&conf.RouterConfig{Balancers: routingConfig.Balancers}).Build()
 	if err != nil {
 		return err
 	}
-	if err := inst.AddFeature(r); err != nil {
-		return err
-	}
-	r.router = inst.GetFeature(routing.RouterType()).(*router.Router)
-	return r.router.ReloadRules(cfg, false)
+	r.router = inst.Router()
+	return r.router.Init(ctx, cfg, inst.DNS(), inst.OutboundManager(), r)
 }
 
 func (g *probeGroup) record(tag string, delay time.Duration) {

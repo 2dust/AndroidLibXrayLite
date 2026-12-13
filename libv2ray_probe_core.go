@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/xtls/xray-core/app/outbound"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	core "github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf"
-	"github.com/xtls/xray-core/transport"
 )
 
 // Only one controller may own a temporary core, including during retries.
@@ -52,10 +52,6 @@ func startProbe(parent context.Context, config *conf.Config, results *probeResul
 	// tag, and Config.Build applies env overrides to the whole process.
 	settings := &conf.Config{LogConfig: config.LogConfig, DNSConfig: config.DNSConfig, Policy: config.Policy}
 	balanced := results != nil && config.RouterConfig != nil && len(config.RouterConfig.Balancers) > 0
-	if balanced {
-		// Install the balancing rules once the observer is available.
-		settings.RouterConfig = &conf.RouterConfig{}
-	}
 	cfg, err := settings.Build()
 	if err != nil {
 		return nil, err
@@ -64,12 +60,12 @@ func startProbe(parent context.Context, config *conf.Config, results *probeResul
 	if err != nil {
 		return nil, err
 	}
-	p.handlers = p.inst.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	p.handlers = p.inst.OutboundManager()
 	if err := p.addOutbounds(config.OutboundConfigs); err != nil {
 		return nil, err
 	}
 	if balanced {
-		if err := results.init(p.inst, config.RouterConfig); err != nil {
+		if err := results.init(p.ctx, p.inst, config.RouterConfig); err != nil {
 			return nil, err
 		}
 	}
@@ -88,17 +84,26 @@ func (p *probeCore) addOutbounds(configs []conf.OutboundDetourConfig) error {
 		if err := p.ctx.Err(); err != nil {
 			return err
 		}
-		// One-off probes must not start detached mux workers.
-		outboundConfig.MuxSettings = nil
 		out, err := outboundConfig.Build()
 		if err != nil {
 			return err
 		}
-		obj, err := core.CreateObject(p.inst, out)
-		if err != nil {
+		// AddOutboundHandler creates the handler with this instance's private dependencies.
+		tag := out.Tag
+		if tag == "" {
+			out.Tag = "probe-default"
+			for p.handlers.GetHandler(out.Tag) != nil {
+				out.Tag += "_"
+			}
+		}
+		if err := core.AddOutboundHandler(p.inst, out); err != nil {
 			return err
 		}
-		h := &probeOutbound{Handler: obj.(outbound.Handler), owner: p}
+		handler := p.handlers.GetHandler(out.Tag)
+		if err := p.handlers.RemoveHandler(p.ctx, out.Tag); err != nil {
+			return err
+		}
+		h := &probeOutbound{Handler: handler, tag: tag, owner: p}
 		if err := p.handlers.AddHandler(p.ctx, h); err != nil {
 			h.Close()
 			return err
@@ -121,10 +126,13 @@ func (p *probeCore) close() {
 
 type probeOutbound struct {
 	outbound.Handler
+	tag   string
 	owner *probeCore
 }
 
-func (h *probeOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+func (h *probeOutbound) Tag() string { return h.tag }
+
+func (h *probeOutbound) Dispatch(ctx context.Context, link *buf.Link) {
 	// A chained dial can arrive while close waits for its parent.
 	locked := h.owner.active.TryRLock()
 	if locked {

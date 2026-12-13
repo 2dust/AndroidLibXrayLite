@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
+	corestats "github.com/xtls/xray-core/app/stats"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	coresession "github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
@@ -27,13 +27,17 @@ const delayProbeTimeout = 12 * time.Second
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.stats == nil {
+	if x.instance == nil {
+		return ""
+	}
+	stats := x.stats.Load()
+	if stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
+	stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
