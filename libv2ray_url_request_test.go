@@ -16,14 +16,72 @@ import (
 	"time"
 
 	corenet "github.com/xtls/xray-core/common/net"
-	core "github.com/xtls/xray-core/core"
 	coredns "github.com/xtls/xray-core/features/dns"
-	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
 type assetObserverFunc func() bool
 
 func (f assetObserverFunc) IsActive() bool { return f() }
+
+func TestStopLoopCancelsActiveRequests(t *testing.T) {
+	controller := testHTTPController(t)
+	dir := t.TempDir()
+	asset := filepath.Join(dir, "asset")
+	if err := os.WriteFile(asset, []byte("previous"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 3)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "2")
+		_, _ = io.WriteString(w, "a")
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		<-release
+	}))
+	defer server.Close()
+	defer close(release)
+
+	results := make(chan error, 3)
+	go func() {
+		_, err := controller.GetUrlContent(server.URL, "proxy")
+		results <- err
+	}()
+	go func() {
+		results <- controller.DownloadUrlToFile(server.URL, "proxy", "", filepath.Join(dir, "subscription"), 15000)
+	}()
+	go func() {
+		results <- controller.DownloadAssetToFile(server.URL, "proxy", "", asset, 15000, assetObserverFunc(func() bool { return true }))
+	}()
+	for range 3 {
+		select {
+		case <-started:
+		case err := <-results:
+			t.Fatalf("request ended before stop: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("requests did not reach the server")
+		}
+	}
+	if err := controller.StopLoop(); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		select {
+		case err := <-results:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("request error = %v, want cancellation", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("request outlived core shutdown")
+		}
+	}
+	if got, err := os.ReadFile(asset); err != nil || string(got) != "previous" {
+		t.Fatalf("installed asset = %q, error = %v", got, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("unexpected files after shutdown: %v, error = %v", entries, err)
+	}
+}
 
 func TestAssetDownloadKeepsReadingWhileBytesArrive(t *testing.T) {
 	controller := testHTTPController(t)
@@ -236,8 +294,8 @@ func TestResolvePublicCoreRedirect(t *testing.T) {
 		"dns":{"hosts":{"public.invalid":["192.168.1.1","1.1.1.1"],"private.invalid":"192.168.1.1"}},
 		"outbounds":[{"protocol":"freedom","tag":"proxy"}]
 	}`)
-	configured := controller.coreInstance.GetFeature(coredns.ClientType()).(coredns.Client)
-	implicit := testHTTPController(t).coreInstance.GetFeature(coredns.ClientType()).(coredns.Client)
+	configured := controller.instance.GetFeature(coredns.ClientType()).(coredns.Client)
+	implicit := testHTTPController(t).instance.GetFeature(coredns.ClientType()).(coredns.Client)
 	for _, tc := range []struct {
 		host, want string
 		resolver   coredns.Client
@@ -428,17 +486,10 @@ func testHTTPController(t *testing.T) *CoreController {
 
 func testHTTPControllerWithConfig(t *testing.T, content string) *CoreController {
 	t.Helper()
-	config, err := coreserial.LoadJSONConfig(strings.NewReader(content))
-	if err != nil {
+	controller := new(CoreController)
+	if err := controller.StartLoop(content, 0); err != nil {
 		t.Fatal(err)
 	}
-	inst, err := core.New(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = inst.Close() })
-	if err := inst.Start(); err != nil {
-		t.Fatal(err)
-	}
-	return &CoreController{coreInstance: inst, IsRunning: true, balancerFallbacks: configuredBalancerFallbacks(config)}
+	t.Cleanup(func() { _ = controller.StopLoop() })
+	return controller
 }

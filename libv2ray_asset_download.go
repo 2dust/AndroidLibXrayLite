@@ -28,7 +28,11 @@ func (x *CoreController) DownloadAssetToFile(url, outboundTag, headersJSON, file
 		stall = 15 * time.Second
 	}
 
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, _, err := x.beginProbe()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
 	start := time.Now()
 	var lastProgress atomic.Int64
 	markProgress := func() { lastProgress.Store(time.Since(start).Nanoseconds()) }
@@ -59,7 +63,9 @@ func (x *CoreController) DownloadAssetToFile(url, outboundTag, headersJSON, file
 		<-done
 	}()
 
-	_, err := x.downloadURLToFile(ctx, url, outboundTag, headersJSON, filePath, 0, markProgress)
+	// Release the core before waiting for a possibly reentrant observer.
+	defer x.probes.Done()
+	_, err = x.downloadURLToFile(ctx, url, outboundTag, headersJSON, filePath, markProgress)
 	if err != nil && context.Cause(ctx) != nil {
 		return context.Cause(ctx)
 	}

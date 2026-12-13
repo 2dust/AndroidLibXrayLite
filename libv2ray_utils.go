@@ -29,17 +29,21 @@ import (
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
+const delayProbeTimeout = 12 * time.Second
+
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
 // Returns an empty string if the stats manager is not initialized or no counters exist.
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
-	if x.statsManager == nil {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	x.statsManager.VisitCounters(func(name string, counter corestats.Counter) bool {
+	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
@@ -63,27 +67,44 @@ func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	return b.String()
 }
 
+// beginProbe registers a request before StopLoop can cancel and close its core.
+// Each successful call must be paired with x.probes.Done().
+func (x *CoreController) beginProbe() (context.Context, *core.Instance, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.instance == nil {
+		return nil, nil, errors.New("core instance is nil")
+	}
+	x.probes.Add(1)
+	return x.probeContext, x.instance, nil
+}
+
 // MeasureDelay measures network latency to a specified URL through the current core instance
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
 func (x *CoreController) MeasureDelay(url string) (int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, instance, err := x.beginProbe()
+	if err != nil {
+		return -1, err
+	}
+	defer x.probes.Done()
+	ctx, cancel := context.WithTimeout(ctx, delayProbeTimeout)
 	defer cancel()
 
-	return measureInstDelay(ctx, x.coreInstance, url)
+	return measureInstDelay(ctx, instance, url)
 }
 
 // GetBalancerPrincipleTarget returns the strategy's current first-choice
 // outbound. An empty result means the observatory has not produced a viable
 // target yet or the running profile has no compatible balancer.
 func (x *CoreController) GetBalancerPrincipleTarget(balancerTag string) (string, error) {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+	x.mu.Lock()
+	defer x.mu.Unlock()
 
-	if !x.IsRunning || x.coreInstance == nil {
+	if x.instance == nil {
 		return "", nil
 	}
-	return firstBalancerPrincipleTarget(x.coreInstance, balancerTag)
+	return firstBalancerPrincipleTarget(x.instance, balancerTag)
 }
 
 func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (string, error) {
@@ -112,11 +133,11 @@ func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (stri
 // GetBalancerOutbound resolves an explicit app-request outbound, honoring an active
 // override and the configured group fallback when the strategy has no target.
 func (x *CoreController) GetBalancerOutbound(balancerTag string) (string, error) {
-	x.coreMutex.Lock()
-	defer x.coreMutex.Unlock()
+	x.mu.Lock()
+	defer x.mu.Unlock()
 
-	inst := x.coreInstance
-	if !x.IsRunning || inst == nil {
+	inst := x.instance
+	if inst == nil {
 		return "", errors.New("core is not running")
 	}
 	if router, ok := inst.GetFeature(corerouting.RouterType()).(corerouting.BalancerOverrider); ok {
@@ -188,7 +209,15 @@ func (x *CoreController) GetRoutedUrlContent(rawURL, headersJSON string) (string
 }
 
 func (x *CoreController) getURLContent(url, outboundTag, headersJSON string) (string, error) {
-	resp, err := x.getURL(context.Background(), url, outboundTag, headersJSON, 5*time.Second)
+	ctx, _, err := x.beginProbe()
+	if err != nil {
+		return "", err
+	}
+	defer x.probes.Done()
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	resp, err := x.getURL(ctx, url, outboundTag, headersJSON)
 	if err != nil {
 		return "", err
 	}
@@ -217,17 +246,24 @@ func (x *CoreController) DownloadUrlToFileWithHeaders(url string, outboundTag st
 		timeout = 15 * time.Second
 	}
 
-	return x.downloadURLToFile(context.Background(), url, outboundTag, headersJSON, filePath, timeout, nil)
+	ctx, _, err := x.beginProbe()
+	if err != nil {
+		return "", err
+	}
+	defer x.probes.Done()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return x.downloadURLToFile(ctx, url, outboundTag, headersJSON, filePath, nil)
 }
 
-func (x *CoreController) downloadURLToFile(ctx context.Context, url, outboundTag, headersJSON, filePath string, timeout time.Duration, progress func()) (string, error) {
+func (x *CoreController) downloadURLToFile(ctx context.Context, url, outboundTag, headersJSON, filePath string, progress func()) (string, error) {
 	if filePath == "" {
 		return "", errors.New("file path is empty")
 	}
 	if outboundTag == "" {
 		return "", errors.New("outbound tag is empty")
 	}
-	resp, err := x.getURL(ctx, url, outboundTag, headersJSON, timeout)
+	resp, err := x.getURL(ctx, url, outboundTag, headersJSON)
 	if err != nil {
 		return "", err
 	}
@@ -299,23 +335,25 @@ func copyCoreResponseBody(dst io.Writer, resp *http.Response, limit int64) error
 	return nil
 }
 
-func (x *CoreController) getURL(ctx context.Context, url string, outboundTag string, headersJSON string, timeout time.Duration) (*http.Response, error) {
-	x.coreMutex.Lock()
-	inst := x.coreInstance
-	running := x.IsRunning
-	x.coreMutex.Unlock()
-
-	if !running || inst == nil {
-		return nil, errors.New("core is not running")
-	}
+func (x *CoreController) getURL(ctx context.Context, url, outboundTag, headersJSON string) (*http.Response, error) {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+			// net/http can return while a dial is still resolving a redirect.
+			// Hold the core independently and honor the original request's cancellation.
+			_, inst, err := x.beginProbe()
+			if err != nil {
+				return nil, err
+			}
+			defer x.probes.Done()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
 				return nil, err
 			}
-			if ctx.Value(publicCoreRedirectKey{}) == true {
+			if dialCtx.Value(publicCoreRedirectKey{}) == true {
 				resolver, _ := inst.GetFeature(coredns.ClientType()).(coredns.Client)
 				dest.Address, err = resolvePublicCoreRedirect(dest.Address, resolver)
 				if err != nil {
@@ -325,13 +363,14 @@ func (x *CoreController) getURL(ctx context.Context, url string, outboundTag str
 					return nil, err
 				}
 			}
+			// Xray consumes the forced tag. Give each hop its own session.
 			if outboundTag != "" {
-				ctx = coresession.SetForcedOutboundTagToContext(ctx, outboundTag)
+				return core.Dial(coresession.SetForcedOutboundTagToContext(ctx, outboundTag), inst, dest)
 			}
 			return core.Dial(ctx, inst, dest)
 		},
 	}
-	if timeout > 0 {
+	if _, bounded := ctx.Deadline(); bounded {
 		tr.TLSHandshakeTimeout = 5 * time.Second
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -348,7 +387,6 @@ func (x *CoreController) getURL(ctx context.Context, url string, outboundTag str
 
 	client := &http.Client{
 		Transport:     tr,
-		Timeout:       timeout,
 		CheckRedirect: checkCoreRequestRedirect,
 	}
 	resp, err := client.Do(req)
@@ -488,9 +526,35 @@ func applyRequestHeaders(req *http.Request, headers map[string]string) {
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
 func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-	config, err := coreserial.LoadJSONConfig(strings.NewReader(ConfigureFileContent))
+	ctx, cancel := context.WithTimeout(context.Background(), delayProbeTimeout)
+	inst, err := newProbeInstance(ctx, ConfigureFileContent)
 	if err != nil {
-		return -1, fmt.Errorf("config load error: %w", err)
+		cancel()
+		return -1, err
+	}
+	defer func() {
+		cancel()
+		inst.Close()
+	}()
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	if err := inst.Start(); err != nil {
+		return -1, fmt.Errorf("startup failed: %w", err)
+	}
+	return measureInstDelay(ctx, inst, url)
+}
+
+func newProbeInstance(ctx context.Context, configContent string) (*core.Instance, error) {
+	coreInitMu.Lock()
+	defer coreInitMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	config, err := coreserial.LoadJSONConfig(strings.NewReader(configContent))
+	if err != nil {
+		return nil, fmt.Errorf("config load error: %w", err)
 	}
 
 	config.Inbound = nil
@@ -504,24 +568,18 @@ func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error
 	}
 	config.App = essentialApp
 
-	inst, err := core.New(config)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	inst, err := core.NewWithContext(ctx, config)
 	if err != nil {
-		return -1, fmt.Errorf("instance creation failed: %w", err)
+		return nil, fmt.Errorf("instance creation failed: %w", err)
 	}
-
-	if err := inst.Start(); err != nil {
-		return -1, fmt.Errorf("startup failed: %w", err)
-	}
-	defer inst.Close()
-	return measureInstDelay(context.Background(), inst, url)
+	return inst, nil
 }
 
 // measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
-	if inst == nil {
-		return -1, errors.New("core instance is nil")
-	}
-
 	if url == "" {
 		url = "https://www.google.com/generate_204"
 	}
@@ -529,7 +587,12 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 	tr := &http.Transport{
 		TLSHandshakeTimeout: 6 * time.Second,
 		DisableKeepAlives:   false,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+			// Dials can outlive individual HTTP requests. Bind Xray's
+			// connection to the shared probe context.
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			dest, err := corenet.ParseDestination(fmt.Sprintf("%s:%s", network, addr))
 			if err != nil {
 				return nil, err
@@ -538,10 +601,7 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		},
 	}
 
-	client := &http.Client{
-		Transport: tr,
-		Timeout:   12 * time.Second,
-	}
+	client := &http.Client{Transport: tr}
 
 	var minDuration int64 = -1
 	success := false
@@ -551,19 +611,13 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 
 	const attempts = 2
 	for i := 0; i < attempts; i++ {
-		select {
-		case <-ctx.Done():
-			if !success {
-				return -1, ctx.Err()
-			}
-			return minDuration, nil
-		default:
+		if ctx.Err() != nil {
+			break
 		}
 
-		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			lastErr = fmt.Errorf("failed to create HTTP request: %w", err)
-			continue
+			return -1, fmt.Errorf("failed to create HTTP request: %w", err)
 		}
 
 		start := time.Now()
@@ -573,14 +627,14 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			continue
 		}
 
-		_, err = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+			resp.Body.Close()
 			lastErr = fmt.Errorf("invalid status: %s", resp.Status)
 			continue
 		}
 
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", err)
 			continue
@@ -592,6 +646,9 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		}
 
 		success = true
+	}
+	if err := ctx.Err(); err != nil && (!success || errors.Is(err, context.Canceled)) {
+		return -1, err
 	}
 	if !success {
 		return -1, lastErr
