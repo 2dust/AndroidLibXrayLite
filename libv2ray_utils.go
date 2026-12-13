@@ -11,10 +11,11 @@ import (
 	"strings"
 	"time"
 
+	corestats "github.com/xtls/xray-core/app/stats"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
+	coresession "github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
@@ -26,13 +27,17 @@ const delayProbeTimeout = 12 * time.Second
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.stats == nil {
+	if x.instance == nil {
+		return ""
+	}
+	stats := x.stats.Load()
+	if stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
+	stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
@@ -129,8 +134,15 @@ func newProbeInstance(ctx context.Context, configContent string) (*core.Instance
 	return inst, nil
 }
 
-// measureInstDelay measures the delay for an instance to a given URL
 func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
+	delay, err := measureHTTPDelay(ctx, inst, "", url, http.MethodGet, 2)
+	if err != nil {
+		return -1, err
+	}
+	return delay.Milliseconds(), nil
+}
+
+func measureHTTPDelay(ctx context.Context, inst *core.Instance, tag, url, method string, attempts int) (time.Duration, error) {
 	if url == "" {
 		url = "https://www.google.com/generate_204"
 	}
@@ -148,25 +160,30 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			if err != nil {
 				return nil, err
 			}
-			return core.Dial(ctx, inst, dest)
+			// Xray consumes the forced tag. Redirects need a fresh one per dial.
+			dialCtx := ctx
+			if tag != "" {
+				dialCtx = coresession.ContextWithContent(ctx, &coresession.Content{SkipDNSResolve: true})
+				dialCtx = coresession.SetForcedOutboundTagToContext(dialCtx, tag)
+			}
+			return core.Dial(dialCtx, inst, dest)
 		},
 	}
 
 	client := &http.Client{Transport: tr}
 
-	var minDuration int64 = -1
+	var minDuration time.Duration
 	success := false
 	var lastErr error
 
 	defer tr.CloseIdleConnections()
 
-	const attempts = 2
 	for i := 0; i < attempts; i++ {
 		if ctx.Err() != nil {
 			break
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return -1, fmt.Errorf("failed to create HTTP request: %w", err)
 		}
@@ -191,7 +208,7 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 			continue
 		}
 
-		duration := time.Since(start).Milliseconds()
+		duration := time.Since(start)
 		if !success || duration < minDuration {
 			minDuration = duration
 		}
