@@ -15,7 +15,6 @@ import (
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
-	_ "github.com/xtls/xray-core/main/distro/all"
 	"github.com/xtls/xray-core/proxy"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
 	"google.golang.org/protobuf/proto"
