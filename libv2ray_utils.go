@@ -13,6 +13,7 @@ import (
 
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
+	coresession "github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
 	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
@@ -72,18 +73,13 @@ func (x *CoreController) MeasureDelay(url string) (int64, error) {
 	defer x.probes.Done()
 	defer cancel()
 
-	return measureInstDelay(ctx, instance, url, http.MethodGet, 2)
+	return measureInstDelay(ctx, instance, url)
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
 func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), delayProbeTimeout)
-	return measureOutboundDelay(ctx, cancel, ConfigureFileContent, url, http.MethodGet, 2)
-}
-
-// The instance context must be canceled before closing its underlying connections.
-func measureOutboundDelay(ctx context.Context, cancel context.CancelFunc, configContent, url, method string, attempts int) (int64, error) {
-	inst, err := newProbeInstance(ctx, configContent)
+	inst, err := newProbeInstance(ctx, ConfigureFileContent)
 	if err != nil {
 		cancel()
 		return -1, err
@@ -98,7 +94,7 @@ func measureOutboundDelay(ctx context.Context, cancel context.CancelFunc, config
 	if err := inst.Start(); err != nil {
 		return -1, fmt.Errorf("startup failed: %w", err)
 	}
-	return measureInstDelay(ctx, inst, url, method, attempts)
+	return measureInstDelay(ctx, inst, url)
 }
 
 func newProbeInstance(ctx context.Context, configContent string) (*core.Instance, error) {
@@ -134,8 +130,15 @@ func newProbeInstance(ctx context.Context, configContent string) (*core.Instance
 	return inst, nil
 }
 
-// measureInstDelay measures the delay for an instance to a given URL
-func measureInstDelay(ctx context.Context, inst *core.Instance, url, method string, attempts int) (int64, error) {
+func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int64, error) {
+	delay, err := measureHTTPDelay(ctx, inst, "", url, http.MethodGet, 2)
+	if err != nil {
+		return -1, err
+	}
+	return delay.Milliseconds(), nil
+}
+
+func measureHTTPDelay(ctx context.Context, inst *core.Instance, tag, url, method string, attempts int) (time.Duration, error) {
 	if url == "" {
 		url = "https://www.google.com/generate_204"
 	}
@@ -153,13 +156,19 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url, method stri
 			if err != nil {
 				return nil, err
 			}
-			return core.Dial(ctx, inst, dest)
+			// Xray consumes the forced tag. Redirects need a fresh one per dial.
+			dialCtx := ctx
+			if tag != "" {
+				dialCtx = coresession.ContextWithContent(ctx, &coresession.Content{SkipDNSResolve: true})
+				dialCtx = coresession.SetForcedOutboundTagToContext(dialCtx, tag)
+			}
+			return core.Dial(dialCtx, inst, dest)
 		},
 	}
 
 	client := &http.Client{Transport: tr}
 
-	var minDuration int64 = -1
+	var minDuration time.Duration
 	success := false
 	var lastErr error
 
@@ -195,7 +204,7 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url, method stri
 			continue
 		}
 
-		duration := time.Since(start).Milliseconds()
+		duration := time.Since(start)
 		if !success || duration < minDuration {
 			minDuration = duration
 		}
