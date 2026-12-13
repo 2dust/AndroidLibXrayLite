@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	coredns "github.com/xtls/xray-core/app/dns/types"
 	corenet "github.com/xtls/xray-core/common/net"
-	coredns "github.com/xtls/xray-core/features/dns"
 )
 
 type assetObserverFunc func() bool
@@ -294,8 +294,8 @@ func TestResolvePublicCoreRedirect(t *testing.T) {
 		"dns":{"hosts":{"public.invalid":["192.168.1.1","1.1.1.1"],"private.invalid":"192.168.1.1"}},
 		"outbounds":[{"protocol":"freedom","tag":"proxy"}]
 	}`)
-	configured := controller.instance.GetFeature(coredns.ClientType()).(coredns.Client)
-	implicit := testHTTPController(t).instance.GetFeature(coredns.ClientType()).(coredns.Client)
+	configured := controller.instance.DNS()
+	implicit := testHTTPController(t).instance.DNS()
 	for _, tc := range []struct {
 		host, want string
 		resolver   coredns.Client

@@ -16,16 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/localdns"
+	coredns "github.com/xtls/xray-core/app/dns/types"
 	corerouter "github.com/xtls/xray-core/app/router"
+	corestats "github.com/xtls/xray-core/app/stats"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	coresession "github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
-	coredns "github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/dns/localdns"
-	coreoutbound "github.com/xtls/xray-core/features/outbound"
-	corerouting "github.com/xtls/xray-core/features/routing"
-	corestats "github.com/xtls/xray-core/features/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
@@ -37,13 +35,17 @@ const delayProbeTimeout = 12 * time.Second
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.stats == nil {
+	if x.instance == nil {
+		return ""
+	}
+	stats := x.stats.Load()
+	if stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
+	stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
@@ -114,11 +116,7 @@ func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (stri
 	if inst == nil {
 		return "", errors.New("core instance is nil")
 	}
-	principle, ok := inst.GetFeature(corerouting.RouterType()).(corerouting.BalancerPrincipleTarget)
-	if !ok {
-		return "", errors.New("router does not expose balancer principle targets")
-	}
-	targets, err := principle.GetPrincipleTarget(balancerTag)
+	targets, err := inst.Router().GetPrincipleTarget(balancerTag)
 	if err != nil {
 		return "", err
 	}
@@ -140,22 +138,16 @@ func (x *CoreController) GetBalancerOutbound(balancerTag string) (string, error)
 	if inst == nil {
 		return "", errors.New("core is not running")
 	}
-	if router, ok := inst.GetFeature(corerouting.RouterType()).(corerouting.BalancerOverrider); ok {
-		target, err := router.GetOverrideTarget(balancerTag)
-		if err == nil && target != "" {
-			return target, nil
-		}
+	if target, err := inst.Router().GetOverrideTarget(balancerTag); err == nil && target != "" {
+		return target, nil
 	}
 	target, err := firstBalancerPrincipleTarget(inst, balancerTag)
 	if err == nil && target != "" {
 		return target, nil
 	}
 	fallback := x.balancerFallbacks[balancerTag]
-	if fallback != "" {
-		manager, ok := inst.GetFeature(coreoutbound.ManagerType()).(coreoutbound.Manager)
-		if ok && manager.GetHandler(fallback) != nil {
-			return fallback, nil
-		}
+	if fallback != "" && inst.OutboundManager().GetHandler(fallback) != nil {
+		return fallback, nil
 	}
 	if err != nil {
 		return "", err
@@ -354,8 +346,7 @@ func (x *CoreController) getURL(ctx context.Context, url, outboundTag, headersJS
 				return nil, err
 			}
 			if dialCtx.Value(publicCoreRedirectKey{}) == true {
-				resolver, _ := inst.GetFeature(coredns.ClientType()).(coredns.Client)
-				dest.Address, err = resolvePublicCoreRedirect(dest.Address, resolver)
+				dest.Address, err = resolvePublicCoreRedirect(dest.Address, inst.DNS())
 				if err != nil {
 					return nil, err
 				}
