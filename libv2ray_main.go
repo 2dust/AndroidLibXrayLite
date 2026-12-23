@@ -12,7 +12,7 @@ import (
 	coreapplog "github.com/xtls/xray-core/app/log"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/features/stats"
+	corestats "github.com/xtls/xray-core/app/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -33,7 +33,7 @@ type CoreController struct {
 	mu            sync.Mutex
 	callback      CoreCallbackHandler
 	instance      *core.Instance
-	stats         corestats.Manager
+	stats         *corestats.Instance
 	probeContext  context.Context
 	cancelProbes  context.CancelFunc
 	probes        sync.WaitGroup
@@ -90,19 +90,19 @@ func InitCoreEnv(envPath string, key string) {
 	mobileAssetsEnabled.Store(true)
 }
 
-// NewCoreController initializes and returns a new CoreController instance
-// Sets up the console log handler and associates it with the provided callback handler
-func NewCoreController(s CoreCallbackHandler) *CoreController {
-	// Register custom logger
-	if err := coreapplog.RegisterHandlerCreator(
-		coreapplog.LogType_Console,
-		func(lt coreapplog.LogType, options coreapplog.HandlerCreatorOptions) (corecommlog.Handler, error) {
-			return corecommlog.NewLogger(createStdoutLogWriter()), nil
-		},
-	); err != nil {
-		log.Printf("Failed to register log handler: %v", err)
+func init() {
+	// Xray reads HandlerCreators without synchronization. Install our console logger before use.
+	coreapplog.HandlerCreators[coreapplog.LogType_Console] = func(
+		lt coreapplog.LogType,
+		options coreapplog.HandlerCreatorOptions,
+	) (corecommlog.Handler, error) {
+		return corecommlog.NewLogger(createStdoutLogWriter()), nil
 	}
+}
 
+// NewCoreController initializes and returns a new CoreController instance
+// and associates it with the provided callback handler
+func NewCoreController(s CoreCallbackHandler) *CoreController {
 	return &CoreController{callback: s}
 }
 
@@ -146,7 +146,7 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) error {
 	}
 	x.instance = instance
 	x.probeContext, x.cancelProbes = context.WithCancel(context.Background())
-	x.stats, _ = instance.GetFeature(corestats.ManagerType()).(corestats.Manager)
+	x.stats = instance.Stats
 	x.queueNotification(true)
 	return nil
 }
