@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        required: false
         type: string
   pull_request:
     branches:
@@ -13,59 +12,134 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
+    name: Build Android bindings
     runs-on: ubuntu-latest
     steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Checkout repository
-      uses: actions/checkout@v6
-      
-    - name: Setup Golang
-      uses: actions/setup-go@v6
-      with:
-        go-version-file: 'go.mod'
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: latest
 
-    - name: Install gomobile
-      run: |
-        go install golang.org/x/mobile/cmd/gomobile@latest
-        export PATH=$PATH:~/go/bin
-        
-    - name: Setup Android SDK
-      uses: android-actions/setup-android@v4
-      with:
-        log-accepted-android-sdk-licenses: false
-        cmdline-tools-version: '14742923'
-        packages: 'platforms;android-37.0 build-tools;37.0.0 platform-tools'
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
 
-    - name: Install NDK
-      run: |
-        echo "y" | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
-          --channel=0 \
-          --install "ndk;29.0.14206865"
-        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> $GITHUB_ENV
+      - name: Install Gomobile and Gobind
+        run: |
+          mobile_version=$(go list -m -f '{{.Version}}' golang.org/x/mobile@latest)
+          go install "golang.org/x/mobile/cmd/gomobile@$mobile_version" \
+            "golang.org/x/mobile/cmd/gobind@$mobile_version"
 
-    - name: Build
-      run: |
-         mkdir -p assets data
-         bash gen_assets.sh download
-         cp -v data/*.dat assets/
-         gomobile init
-         go mod tidy
-         gomobile bind -v -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
- 
-    - name: Upload build artifacts
-      if: github.event.inputs.release_tag == ''
-      uses: actions/upload-artifact@v7
-      with:
-        name: libv2ray
-        path: |
-          ${{ github.workspace }}/libv2ray*r
+      - name: Install Android CLI
+        run: |
+          cli_dir="$RUNNER_TEMP/android-cli"
+          mkdir -p "$cli_dir"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://dl.google.com/android/cli/latest/linux_x86_64/android \
+            --output "$cli_dir/android"
+          chmod +x "$cli_dir/android"
+          echo "$cli_dir" >> "$GITHUB_PATH"
 
-    - name: Upload AndroidLibXrayLite to release
-      if: github.event.inputs.release_tag != ''
-      uses: svenstaro/upload-release-action@v2
-      with:
-        file: ./libv2ray*r
-        tag: ${{ github.event.inputs.release_tag }}
-        file_glob: true
+      - name: Install stable Android platform and NDK
+        run: |
+          sdk_dir="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$sdk_dir"
+          packages=$(android --no-metrics --sdk="$sdk_dir" sdk list --all)
+          latest_package() {
+            awk -v pattern="$1" '$1 ~ pattern && $2 ~ /^[0-9]+([.][0-9]+)*$/ { print $1 }' <<< "$packages" | sort -V | tail -n1
+          }
+          ndk=$(latest_package '^ndk/[0-9]+[.][0-9]+[.][0-9]+$')
+          platform=$(latest_package '^platforms/android-[0-9]+([.][0-9]+)?$')
+          if [[ -z "$ndk" || -z "$platform" ]]; then
+            echo "::error::Could not resolve a stable Android platform and NDK"
+            exit 1
+          fi
+          printf 'Android SDK packages: %s %s\n' "$ndk" "$platform"
+          android --no-metrics --sdk="$sdk_dir" sdk install "$ndk" "$platform"
+          {
+            echo "ANDROID_HOME=$sdk_dir"
+            echo "ANDROID_SDK_ROOT=$sdk_dir"
+            echo "ANDROID_NDK_HOME=$sdk_dir/$ndk"
+          } >> "$GITHUB_ENV"
+
+      - name: Prepare Geo assets
+        run: |
+          mkdir -p assets
+          rules_url=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download
+          curl --fail-early --fail --silent --show-error --location --retry 3 \
+            "$rules_url/geoip.dat" --output assets/geoip.dat \
+            "$rules_url/geosite.dat" --output assets/geosite.dat \
+            https://raw.githubusercontent.com/Loyalsoldier/geoip/release/geoip-only-cn-private.dat \
+            --output assets/geoip-only-cn-private.dat
+          test -s assets/geoip.dat
+          test -s assets/geosite.dat
+          test -s assets/geoip-only-cn-private.dat
+
+      - name: Build Android bindings
+        env:
+          # Gomobile targets Java 8, which triggers obsolete-option warnings on recent JDKs.
+          JDK_JAVAC_OPTIONS: -Xlint:-options
+        run: |
+          gomobile bind -v -androidapi 24 -trimpath -ldflags='-s -w -buildid= -checklinkname=0' ./
+          test -s libv2ray.aar
+          test -s libv2ray-sources.jar
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: libv2ray
+          path: |
+            libv2ray.aar
+            libv2ray-sources.jar
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          ref="refs/tags/$RELEASE_TAG"
+          git check-ref-format "$ref"
+          refs=$(git ls-remote "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$ref" "$ref^{}")
+          target=$(awk -v ref="$ref" '$2 == ref { sha = $1 } $2 == ref "^{}" { peeled = $1 } END { print peeled ? peeled : sha }' <<< "$refs")
+          if [[ -n "$target" && "$target" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag points to a different commit. Run the build on that tag."
+            exit 1
+          fi
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: libv2ray
+
+      - name: Publish release assets
+        uses: svenstaro/upload-release-action@v2
+        with:
+          file: libv2ray*r
+          tag: ${{ inputs.release_tag }}
+          target_commit: ${{ github.sha }}
+          file_glob: true
