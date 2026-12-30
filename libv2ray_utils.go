@@ -391,6 +391,9 @@ func (x *CoreController) getURL(ctx context.Context, url, outboundTag, headersJS
 		resp.StatusCode >= http.StatusMultipleChoices ||
 		resp.StatusCode == http.StatusPartialContent {
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, errCoreNotFound
+		}
 		return nil, fmt.Errorf("invalid status: %s", resp.Status)
 	}
 
@@ -398,6 +401,7 @@ func (x *CoreController) getURL(ctx context.Context, url, outboundTag, headersJS
 }
 
 var (
+	errCoreNotFound           = errors.New("HTTP 404: resource not found")
 	errInsecureCoreRedirect   = errors.New("HTTPS to HTTP redirect is not allowed")
 	errPrivateCoreRedirect    = errors.New("redirect destination is not public")
 	errUnresolvedCoreRedirect = errors.New("redirect destination could not be resolved with configured Xray DNS")

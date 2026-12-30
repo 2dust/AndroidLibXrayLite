@@ -83,6 +83,33 @@ func TestStopLoopCancelsActiveRequests(t *testing.T) {
 	}
 }
 
+func TestAssetFallbackRequiresNotFound(t *testing.T) {
+	controller := testHTTPController(t)
+	observer := assetObserverFunc(func() bool { return true })
+	path := filepath.Join(t.TempDir(), "geoip.dat")
+	if err := os.WriteFile(path, []byte("installed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusPartialContent, http.StatusOK} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, "download")
+		}))
+		found, err := controller.DownloadAssetIfAvailable(server.URL, "proxy", "", path, 1000, observer)
+		server.Close()
+		if found != (status == http.StatusOK) || (err == nil) != (status == http.StatusOK || status == http.StatusNotFound) {
+			t.Fatalf("status %d: found = %v, error = %v", status, found, err)
+		}
+		want := "installed"
+		if found {
+			want = "download"
+		}
+		if body, err := os.ReadFile(path); err != nil || string(body) != want {
+			t.Fatalf("status %d: body = %q, error = %v", status, body, err)
+		}
+	}
+}
+
 func TestAssetDownloadKeepsReadingWhileBytesArrive(t *testing.T) {
 	controller := testHTTPController(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

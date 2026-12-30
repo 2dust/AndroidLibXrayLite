@@ -17,6 +17,16 @@ type AssetDownloadObserver interface {
 
 var errAssetDownloadStalled = errors.New("asset download made no progress")
 
+// DownloadAssetIfAvailable reports a missing release asset separately so the
+// caller can try the previous release. All other failures remain errors.
+func (x *CoreController) DownloadAssetIfAvailable(url, outboundTag, headersJSON, filePath string, stallMillis int64, observer AssetDownloadObserver) (bool, error) {
+	err := x.DownloadAssetToFile(url, outboundTag, headersJSON, filePath, stallMillis, observer)
+	if errors.Is(err, errCoreNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // DownloadAssetToFile streams an asset with a progress watchdog and no total
 // deadline. Interrupted or incomplete transfers leave the destination intact.
 func (x *CoreController) DownloadAssetToFile(url, outboundTag, headersJSON, filePath string, stallMillis int64, observer AssetDownloadObserver) error {
