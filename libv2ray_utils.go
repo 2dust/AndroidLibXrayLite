@@ -35,17 +35,13 @@ const delayProbeTimeout = 12 * time.Second
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.instance == nil {
-		return ""
-	}
-	stats := x.stats.Load()
-	if stats == nil {
+	if x.stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	stats.VisitCounters(func(name string, counter corestats.Counter) bool {
+	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true
@@ -116,7 +112,7 @@ func firstBalancerPrincipleTarget(inst *core.Instance, balancerTag string) (stri
 	if inst == nil {
 		return "", errors.New("core instance is nil")
 	}
-	targets, err := inst.Router().GetPrincipleTarget(balancerTag)
+	targets, err := inst.Router.GetPrincipleTarget(balancerTag)
 	if err != nil {
 		return "", err
 	}
@@ -138,7 +134,7 @@ func (x *CoreController) GetBalancerOutbound(balancerTag string) (string, error)
 	if inst == nil {
 		return "", errors.New("core is not running")
 	}
-	if target, err := inst.Router().GetOverrideTarget(balancerTag); err == nil && target != "" {
+	if target, err := inst.Router.GetOverrideTarget(balancerTag); err == nil && target != "" {
 		return target, nil
 	}
 	target, err := firstBalancerPrincipleTarget(inst, balancerTag)
@@ -146,7 +142,7 @@ func (x *CoreController) GetBalancerOutbound(balancerTag string) (string, error)
 		return target, nil
 	}
 	fallback := x.balancerFallbacks[balancerTag]
-	if fallback != "" && inst.OutboundManager().GetHandler(fallback) != nil {
+	if fallback != "" && inst.Outbound.GetHandler(fallback) != nil {
 		return fallback, nil
 	}
 	if err != nil {
@@ -346,7 +342,7 @@ func (x *CoreController) getURL(ctx context.Context, url, outboundTag, headersJS
 				return nil, err
 			}
 			if dialCtx.Value(publicCoreRedirectKey{}) == true {
-				dest.Address, err = resolvePublicCoreRedirect(dest.Address, inst.DNS())
+				dest.Address, err = resolvePublicCoreRedirect(ctx, dest.Address, inst.DNS)
 				if err != nil {
 					return nil, err
 				}
@@ -437,7 +433,7 @@ func checkCoreRequestRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-func resolvePublicCoreRedirect(address corenet.Address, resolver coredns.Client) (corenet.Address, error) {
+func resolvePublicCoreRedirect(ctx context.Context, address corenet.Address, resolver coredns.Client) (corenet.Address, error) {
 	if address.Family().IsIP() {
 		if !isPublicCoreRedirectIP(address.IP()) {
 			return nil, errPrivateCoreRedirect
@@ -449,7 +445,7 @@ func resolvePublicCoreRedirect(address corenet.Address, resolver coredns.Client)
 	if _, implicitLocalDNS := resolver.(*localdns.Client); resolver == nil || implicitLocalDNS {
 		return nil, errUnresolvedCoreRedirect
 	}
-	ips, _, err := resolver.LookupIP(address.Domain(), coredns.IPOption{IPv4Enable: true, IPv6Enable: true})
+	ips, _, err := resolver.LookupIP(ctx, address.Domain(), coredns.IPOption{IPv4Enable: true, IPv6Enable: true})
 	if err != nil || len(ips) == 0 {
 		return nil, errUnresolvedCoreRedirect
 	}

@@ -159,7 +159,7 @@ func TestAssetDownloadPreservesTheInstalledFileOnStallOrCancellation(t *testing.
 func TestConnectionEndpointLookupUsesTheConfiguredRoute(t *testing.T) {
 	controller := testHTTPControllerWithConfig(t, `{
 		"log":{"loglevel":"none"},
-		"outbounds":[{"protocol":"blackhole","tag":"blocked"},{"protocol":"freedom","tag":"actual-route"}],
+		"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"block"}]},"tag":"blocked"},{"protocol":"freedom","tag":"actual-route"}],
 		"routing":{"rules":[{"type":"field","ip":["127.0.0.1"],"outboundTag":"actual-route"}]}
 	}`)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -294,8 +294,8 @@ func TestResolvePublicCoreRedirect(t *testing.T) {
 		"dns":{"hosts":{"public.invalid":["192.168.1.1","1.1.1.1"],"private.invalid":"192.168.1.1"}},
 		"outbounds":[{"protocol":"freedom","tag":"proxy"}]
 	}`)
-	configured := controller.instance.DNS()
-	implicit := testHTTPController(t).instance.DNS()
+	configured := controller.instance.DNS
+	implicit := testHTTPController(t).instance.DNS
 	for _, tc := range []struct {
 		host, want string
 		resolver   coredns.Client
@@ -307,7 +307,7 @@ func TestResolvePublicCoreRedirect(t *testing.T) {
 		{"private.invalid", "", configured, errPrivateCoreRedirect},
 		{"public.invalid", "", implicit, errUnresolvedCoreRedirect},
 	} {
-		resolved, err := resolvePublicCoreRedirect(corenet.ParseAddress(tc.host), tc.resolver)
+		resolved, err := resolvePublicCoreRedirect(t.Context(), corenet.ParseAddress(tc.host), tc.resolver)
 		if err != tc.wantError {
 			t.Errorf("resolve %s: error = %v, want %v", tc.host, err, tc.wantError)
 		} else if err == nil && (!resolved.Family().IsIP() || resolved.String() != tc.want) {
@@ -446,8 +446,8 @@ func TestAppRequestsUseConfiguredBalancerFallback(t *testing.T) {
 	controller := testHTTPControllerWithConfig(t, `{
 		"log":{"loglevel":"none"},
 		"outbounds":[
-			{"protocol":"blackhole","tag":"blocked"},
-			{"protocol":"blackhole","tag":"member"},
+			{"protocol":"freedom","settings":{"firewall":[{"action":"block"}]},"tag":"blocked"},
+			{"protocol":"freedom","settings":{"firewall":[{"action":"block"}]},"tag":"member"},
 			{"protocol":"freedom","tag":"group-fallback"}
 		],
 		"observatory":{"subjectSelector":["unobserved"]},
@@ -481,7 +481,7 @@ func testHTTPController(t *testing.T) *CoreController {
 	t.Helper()
 	// A blocked default outbound makes successful downloads prove that the
 	// requested outbound is selected, including after an HTTP redirect.
-	return testHTTPControllerWithConfig(t, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"blackhole","tag":"blocked"},{"protocol":"freedom","tag":"proxy"}]}`)
+	return testHTTPControllerWithConfig(t, `{"log":{"loglevel":"none"},"outbounds":[{"protocol":"freedom","settings":{"firewall":[{"action":"block"}]},"tag":"blocked"},{"protocol":"freedom","tag":"proxy"}]}`)
 }
 
 func testHTTPControllerWithConfig(t *testing.T, content string) *CoreController {
