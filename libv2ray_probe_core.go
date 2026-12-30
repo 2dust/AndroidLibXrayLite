@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/xtls/xray-core/app/outbound"
+	proxyman "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	core "github.com/xtls/xray-core/core"
@@ -60,7 +61,7 @@ func startProbe(parent context.Context, config *conf.Config, results *probeResul
 	if err != nil {
 		return nil, err
 	}
-	p.handlers = p.inst.OutboundManager()
+	p.handlers = p.inst.Outbound
 	if err := p.addOutbounds(config.OutboundConfigs); err != nil {
 		return nil, err
 	}
@@ -88,22 +89,13 @@ func (p *probeCore) addOutbounds(configs []conf.OutboundDetourConfig) error {
 		if err != nil {
 			return err
 		}
-		// AddOutboundHandler creates the handler with this instance's private dependencies.
-		tag := out.Tag
-		if tag == "" {
-			out.Tag = "probe-default"
-			for p.handlers.GetHandler(out.Tag) != nil {
-				out.Tag += "_"
-			}
-		}
-		if err := core.AddOutboundHandler(p.inst, out); err != nil {
+		// Removing a registered handler now closes its transport. Wrap it
+		// before registration, using the same dependencies as core.AddOutboundHandler.
+		handler, err := proxyman.NewHandler(p.inst.Ctx, out, p.inst.Policy, p.inst.Stats, core.NewOutboundProxy)
+		if err != nil {
 			return err
 		}
-		handler := p.handlers.GetHandler(out.Tag)
-		if err := p.handlers.RemoveHandler(p.ctx, out.Tag); err != nil {
-			return err
-		}
-		h := &probeOutbound{Handler: handler, tag: tag, owner: p}
+		h := &probeOutbound{Handler: handler, owner: p}
 		if err := p.handlers.AddHandler(p.ctx, h); err != nil {
 			h.Close()
 			return err
@@ -126,11 +118,8 @@ func (p *probeCore) close() {
 
 type probeOutbound struct {
 	outbound.Handler
-	tag   string
 	owner *probeCore
 }
-
-func (h *probeOutbound) Tag() string { return h.tag }
 
 func (h *probeOutbound) Dispatch(ctx context.Context, link *buf.Link) {
 	// A chained dial can arrive while close waits for its parent.

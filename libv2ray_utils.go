@@ -27,17 +27,13 @@ const delayProbeTimeout = 12 * time.Second
 func (x *CoreController) QueryAllOutboundTrafficStats() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.instance == nil {
-		return ""
-	}
-	stats := x.stats.Load()
-	if stats == nil {
+	if x.stats == nil {
 		return ""
 	}
 
 	var b strings.Builder
 
-	stats.VisitCounters(func(name string, counter corestats.Counter) bool {
+	x.stats.VisitCounters(func(name string, counter corestats.Counter) bool {
 		parts := strings.Split(name, ">>>")
 		if len(parts) != 4 || parts[0] != "outbound" || parts[2] != "traffic" {
 			return true

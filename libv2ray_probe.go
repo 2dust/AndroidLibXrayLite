@@ -245,8 +245,8 @@ func (r *probeResults) init(ctx context.Context, inst *core.Instance, routingCon
 	if err != nil {
 		return err
 	}
-	r.router = inst.Router()
-	return r.router.Init(ctx, cfg, inst.DNS(), inst.OutboundManager(), r)
+	r.router = inst.Router
+	return r.router.Init(ctx, cfg, inst.DNS, inst.Outbound, r)
 }
 
 func (g *probeGroup) record(tag string, delay time.Duration) {

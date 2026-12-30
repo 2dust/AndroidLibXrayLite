@@ -53,3 +53,37 @@ func TestProbeFallbackRetainsSingleHeadRequest(t *testing.T) {
 		t.Fatalf("probe fallback made %d requests, want 1", requests.Load())
 	}
 }
+
+type probeRecorder struct {
+	delays    []int64
+	completed []bool
+}
+
+func (r *probeRecorder) OnProbeResult(_ string, delay int64, completed bool) {
+	r.delays = append(r.delays, delay)
+	r.completed = append(r.completed, completed)
+}
+
+func TestProgressiveProbeKeepsRegisteredHandlersLive(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	config := `{
+		"log":{"loglevel":"none"},
+		"outbounds":[{"protocol":"freedom","tag":"member-a"},{"protocol":"freedom","tag":"member-b"}],
+		"routing":{"balancers":[{"tag":"group","selector":["member-"],"strategy":{"type":"leastPing"}}]},
+		"burstObservatory":{"pingConfig":{"destination":"` + server.URL + `"}}
+	}`
+	groups := `[{"guid":"profile","balancerTag":"group","outboundTags":["member-a","member-b"]}]`
+	controller := NewProbeController()
+	defer controller.Cancel()
+	var results probeRecorder
+	if err := controller.Probe(config, groups, 2, &results); err != nil {
+		t.Fatal(err)
+	}
+	if len(results.delays) != 2 || results.delays[0] < 1 || results.delays[1] < 1 ||
+		results.completed[0] || !results.completed[1] {
+		t.Fatalf("unexpected updates: %+v", results)
+	}
+}
