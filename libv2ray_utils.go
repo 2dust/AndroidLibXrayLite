@@ -11,14 +11,22 @@ import (
 	"strings"
 	"time"
 
+	corestats "github.com/xtls/xray-core/app/stats"
 	corenet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/serial"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/app/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
-const delayProbeTimeout = 12 * time.Second
+func resolveDelayTimeout(timeoutSec int64) time.Duration {
+	if timeoutSec <= 0 {
+		return 12 * time.Second
+	}
+	if timeoutSec > 60 {
+		return 60 * time.Second
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
 
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
@@ -59,14 +67,14 @@ func (x *CoreController) QueryAllOutboundTrafficStats() string {
 // MeasureDelay measures network latency to a specified URL through the current core instance
 // Uses a 12-second timeout context and returns the round-trip time in milliseconds
 // An error is returned if the connection fails or returns an unexpected status
-func (x *CoreController) MeasureDelay(url string) (int64, error) {
+func (x *CoreController) MeasureDelay(url string, timeoutSec int64) (int64, error) {
 	x.mu.Lock()
 	instance := x.instance
 	if instance == nil {
 		x.mu.Unlock()
 		return -1, errors.New("core instance is nil")
 	}
-	ctx, cancel := context.WithTimeout(x.probeContext, delayProbeTimeout)
+	ctx, cancel := context.WithTimeout(x.probeContext, resolveDelayTimeout(timeoutSec))
 	x.probes.Add(1)
 	x.mu.Unlock()
 	defer x.probes.Done()
@@ -76,8 +84,8 @@ func (x *CoreController) MeasureDelay(url string) (int64, error) {
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
-func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), delayProbeTimeout)
+func MeasureOutboundDelay(ConfigureFileContent string, url string, timeoutSec int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), resolveDelayTimeout(timeoutSec))
 	inst, err := newProbeInstance(ctx, ConfigureFileContent)
 	if err != nil {
 		cancel()
@@ -175,20 +183,20 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			continue
+			break
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("invalid status: %s", resp.Status)
-			continue
+			break
 		}
 
 		_, err = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", err)
-			continue
+			break
 		}
 
 		duration := time.Since(start).Milliseconds()
