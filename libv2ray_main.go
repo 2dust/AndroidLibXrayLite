@@ -10,9 +10,9 @@ import (
 	"sync"
 
 	coreapplog "github.com/xtls/xray-core/app/log"
+	corestats "github.com/xtls/xray-core/app/stats"
 	corecommlog "github.com/xtls/xray-core/common/log"
 	core "github.com/xtls/xray-core/core"
-	corestats "github.com/xtls/xray-core/app/stats"
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 	_ "github.com/xtls/xray-core/main/distro/all"
 	browser_dialer "github.com/xtls/xray-core/transport/internet/browser_dialer"
@@ -25,7 +25,7 @@ const (
 	xudpBaseKey          = "xray.xudp.basekey"
 	tunFdKey             = "xray.tun.fd"
 	browserDialerAddress = "xray.browser.dialer"
-	libVersion           = 40 // Library version, update here only
+	libVersion           = 41 // Library version, update here only
 )
 
 // CoreController represents a controller for managing Xray core instance lifecycle

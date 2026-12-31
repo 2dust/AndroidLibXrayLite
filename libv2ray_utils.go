@@ -27,7 +27,15 @@ import (
 	coreserial "github.com/xtls/xray-core/infra/conf/serial"
 )
 
-const delayProbeTimeout = 12 * time.Second
+func resolveDelayTimeout(timeoutSec int64) time.Duration {
+	if timeoutSec <= 0 {
+		return 12 * time.Second
+	}
+	if timeoutSec > 60 {
+		return 60 * time.Second
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
 
 // QueryAllOutboundTrafficStats retrieves and resets all outbound traffic counters.
 // Returns a single-line text in format: tag,direction,value;tag,direction,value;
@@ -78,15 +86,15 @@ func (x *CoreController) beginProbe() (context.Context, *core.Instance, error) {
 }
 
 // MeasureDelay measures network latency to a specified URL through the current core instance
-// Uses a 12-second timeout context and returns the round-trip time in milliseconds
+// Returns the round-trip time in milliseconds. The timeout defaults to 12 seconds and is capped at 60.
 // An error is returned if the connection fails or returns an unexpected status
-func (x *CoreController) MeasureDelay(url string) (int64, error) {
+func (x *CoreController) MeasureDelay(url string, timeoutSec int64) (int64, error) {
 	ctx, instance, err := x.beginProbe()
 	if err != nil {
 		return -1, err
 	}
 	defer x.probes.Done()
-	ctx, cancel := context.WithTimeout(ctx, delayProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, resolveDelayTimeout(timeoutSec))
 	defer cancel()
 
 	return measureInstDelay(ctx, instance, url)
@@ -516,8 +524,8 @@ func applyRequestHeaders(req *http.Request, headers map[string]string) {
 }
 
 // MeasureOutboundDelay measures the outbound delay for a given configuration and URL
-func MeasureOutboundDelay(ConfigureFileContent string, url string) (int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), delayProbeTimeout)
+func MeasureOutboundDelay(ConfigureFileContent string, url string, timeoutSec int64) (int64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), resolveDelayTimeout(timeoutSec))
 	inst, err := newProbeInstance(ctx, ConfigureFileContent)
 	if err != nil {
 		cancel()
@@ -615,20 +623,20 @@ func measureInstDelay(ctx context.Context, inst *core.Instance, url string) (int
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			continue
+			break
 		}
 
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("invalid status: %s", resp.Status)
-			continue
+			break
 		}
 
 		_, err = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", err)
-			continue
+			break
 		}
 
 		duration := time.Since(start).Milliseconds()
