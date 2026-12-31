@@ -39,6 +39,8 @@ type CoreController struct {
 	probes        sync.WaitGroup
 	notifications []lifecycleNotification
 	notifying     bool
+
+	balancerFallbacks map[string]string
 }
 
 type lifecycleNotification struct {
@@ -140,7 +142,7 @@ func (x *CoreController) StartLoop(configContent string, tunFd int32) error {
 		return nil
 	}
 
-	instance, err := startCore(configContent, tunFd)
+	instance, err := x.startCore(configContent, tunFd)
 	if err != nil {
 		return err
 	}
@@ -168,6 +170,7 @@ func (x *CoreController) StopLoop() error {
 		log.Printf("core shutdown error: %v", err)
 	}
 	x.instance, x.stats = nil, nil
+	x.balancerFallbacks = nil
 	x.queueNotification(false)
 	return nil
 }
@@ -224,7 +227,7 @@ func ReconcileBrowserDialer(dialerAddr string) {
 	browser_dialer.Reload()
 }
 
-func startCore(configContent string, tunFd int32) (*core.Instance, error) {
+func (x *CoreController) startCore(configContent string, tunFd int32) (*core.Instance, error) {
 	coreInitMu.Lock()
 	defer coreInitMu.Unlock()
 
@@ -245,6 +248,7 @@ func startCore(configContent string, tunFd int32) (*core.Instance, error) {
 		}
 		return nil, fmt.Errorf("startup failed: %w", err)
 	}
+	x.balancerFallbacks = configuredBalancerFallbacks(config)
 	return instance, nil
 }
 
